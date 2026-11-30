@@ -1,0 +1,14 @@
+.gradle/
+build/
+local.properties
+.superpowers/
+.idea/
+*.iml
+.kotlin/
+captures/
+secrets.properties
+dist/
+
+# Built apps
+*.apk
+*.aab
