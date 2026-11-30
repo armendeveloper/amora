@@ -19,6 +19,8 @@ sealed interface BrainEvent {
     data class Text(val delta: String) : BrainEvent
     data class Remembered(val memory: Memory) : BrainEvent
     data class Forgot(val id: String) : BrainEvent
+    /** A new model round starts after a tool call; earlier text is complete. */
+    data object RoundBreak : BrainEvent
     data class Finished(val fullText: String) : BrainEvent
     data class Failed(val reason: Failure) : BrainEvent
 }

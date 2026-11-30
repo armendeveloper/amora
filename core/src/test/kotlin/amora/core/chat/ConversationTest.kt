@@ -251,4 +251,162 @@ class ConversationTest {
         assertEquals(emptyList(), c.messages.value)
         assertEquals(emptyList(), chat.load())
     }
+
+    // ---- Final-review regressions ----
+
+    /** A brain that answers request N with script N; a script may stall forever after its events. */
+    private class Script(val events: List<BrainEvent>, val stallAfter: Boolean = false)
+
+    private fun scripted(vararg scripts: Script) = CompanionBrain { req ->
+        val s = scripts[requests.size.coerceAtMost(scripts.lastIndex)]
+        requests += req
+        flow {
+            s.events.forEach { emit(it) }
+            if (s.stallAfter) CompletableDeferred<Unit>().await()
+        }
+    }
+
+    @Test
+    fun sendWhileSpeakingMidStream_keepsHerPartialReply() = runTest {
+        val c = conversation(
+            scripted(
+                Script(listOf(BrainEvent.Text("I had such a lovely day today. ")), stallAfter = true),
+                Script(reply("Okay love.").toList()),
+            ),
+        )
+        c.send("How was your day?")
+        advanceUntilIdle()
+        assertEquals(Phase.SPEAKING, c.phase.value)
+        c.send("Tell me more")
+        advanceUntilIdle()
+        val expected = listOf(
+            Role.USER to "How was your day?",
+            Role.HER to "I had such a lovely day today.",
+            Role.USER to "Tell me more",
+            Role.HER to "Okay love.",
+        )
+        assertEquals(expected, c.messages.value.map { it.role to it.text })
+        assertEquals(expected, chat.load().map { it.role to it.text })
+    }
+
+    @Test
+    fun listenWhileSpeakingMidStream_clearsDraftAndKeepsReply() = runTest {
+        val c = conversation(
+            scripted(Script(listOf(BrainEvent.Text("I had such a lovely day today. ")), stallAfter = true)),
+            FakeOut(),
+            FakeIn(),
+        )
+        c.send("How was your day?")
+        advanceUntilIdle()
+        c.listen()
+        advanceUntilIdle()
+        assertNull(c.draftReply.value)
+        assertEquals("I had such a lovely day today.", c.messages.value.last().text)
+    }
+
+    @Test
+    fun handsFree_voiceTurnAfterTypedMessage_usesSpokenPrompt() = runTest {
+        val input = FakeIn(Heard.Text("Բարև"))
+        val c = conversation(brain(*reply("Hello love. ")), FakeOut(), input)
+        c.setHandsFree(true)
+        c.send("hi")
+        advanceUntilIdle()
+        assertEquals(2, requests.size)
+        assertFalse(requests[0].context.contains("spoken aloud"))
+        assertTrue(requests[1].context.contains("spoken aloud"))
+    }
+
+    @Test
+    fun moodTagInLaterToolRound_isHiddenAndRoundsAreSeparated() = runTest {
+        val out = FakeOut()
+        val c = conversation(
+            brain(
+                BrainEvent.Text("[mood:loving] A cat named Nuni!"),
+                BrainEvent.RoundBreak,
+                BrainEvent.Text("[mood:happy] I love her already."),
+                BrainEvent.Finished(""),
+            ),
+            out,
+        )
+        c.send("I have a cat named Nuni")
+        advanceUntilIdle()
+        assertEquals("A cat named Nuni! I love her already.", c.messages.value.last().text)
+        assertEquals(Mood.HAPPY, c.mood.value)
+        assertTrue(out.spoken.none { "mood" in it }, out.spoken.toString())
+    }
+
+    @Test
+    fun roundBreakAfterTrailingSpace_noDoubleSpace() = runTest {
+        val c = conversation(
+            brain(BrainEvent.Text("A cat named Nuni! "), BrainEvent.RoundBreak, BrainEvent.Text("She sounds adorable."), BrainEvent.Finished("")),
+        )
+        c.send("I have a cat")
+        advanceUntilIdle()
+        assertEquals("A cat named Nuni! She sounds adorable.", c.messages.value.last().text)
+    }
+
+    @Test
+    fun cancelTurn_whileThinking_returnsToIdleAndKeepsMessage() = runTest {
+        val c = conversation(scripted(Script(emptyList(), stallAfter = true), Script(reply("Hi again.").toList())))
+        c.send("First")
+        advanceUntilIdle()
+        assertEquals(Phase.THINKING, c.phase.value)
+        c.cancelTurn()
+        advanceUntilIdle()
+        assertEquals(Phase.IDLE, c.phase.value)
+        assertEquals(listOf("First"), c.messages.value.map { it.text })
+        c.send("Second")
+        advanceUntilIdle()
+        assertEquals(2, requests.size)
+        assertEquals("Hi again.", c.messages.value.last().text)
+    }
+
+    @Test
+    fun brainThrows_turnEndsWithErrorBubble() = runTest {
+        val input = FakeIn(Heard.Text("Hi"))
+        val c = conversation(CompanionBrain { flow { throw IllegalStateException("boom") } }, FakeOut(), input)
+        c.setHandsFree(true)
+        advanceUntilIdle()
+        val last = c.messages.value.last()
+        assertTrue(last.isError)
+        assertEquals(friendlyText(Failure.OTHER), last.text)
+        assertEquals(Phase.IDLE, c.phase.value)
+        assertFalse(c.handsFree.value)
+    }
+
+    @Test
+    fun interruptMidStream_stopsLookingLikeSpeaking() = runTest {
+        val out = FakeOut()
+        val c = conversation(scripted(Script(listOf(BrainEvent.Text("First sentence is here. ")), stallAfter = true)), out)
+        c.send("Talk to me")
+        advanceUntilIdle()
+        assertEquals(Phase.SPEAKING, c.phase.value)
+        c.interrupt()
+        advanceUntilIdle()
+        assertEquals(Phase.THINKING, c.phase.value)
+    }
+
+    @Test
+    fun interruptedReply_speaksNoMoreSentences() = runTest {
+        val out = FakeOut()
+        gate = CompletableDeferred()
+        val c = conversation(brain(BrainEvent.Text("One long sentence here. "), BrainEvent.Text("And another one now. "), BrainEvent.Finished("")), out)
+        c.send("Talk")
+        advanceUntilIdle()
+        c.interrupt()
+        gate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(emptyList(), out.spoken)
+        assertEquals(Phase.IDLE, c.phase.value)
+    }
+
+    @Test
+    fun wrongScriptForVoice_isNotSpoken() = runTest {
+        settings.update { it.copy(voiceLanguage = "en-US") }
+        val out = FakeOut()
+        val c = conversation(brain(*reply("Բարև, սիրելիս։ Ինչպե՞ս ես այսօր։ Hello my love, I am here. ")), out)
+        c.send("Բարև")
+        advanceUntilIdle()
+        assertEquals(listOf("Hello my love, I am here."), out.spoken)
+    }
 }

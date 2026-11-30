@@ -182,7 +182,7 @@ fun SettingsScreen(graph: AppGraph, onBack: () -> Unit, onOpenMemories: () -> Un
                             label = "Phone voice",
                             current = s.systemVoiceName ?: "Automatic",
                             options = listOf("Automatic") + voices,
-                            onPick = { v -> update { it.copy(systemVoiceName = v.takeIf { it != "Automatic" }) } },
+                            onPick = { index -> update { it.copy(systemVoiceName = if (index == 0) null else voices[index - 1]) } },
                         )
                     }
                     Text("Pitch: ${"%.1f".format(s.pitch)}", style = MaterialTheme.typography.labelLarge)
@@ -226,8 +226,8 @@ fun SettingsScreen(graph: AppGraph, onBack: () -> Unit, onOpenMemories: () -> Un
                         label = "Her voice",
                         current = s.elevenVoiceName.ifBlank { "Choose…" },
                         options = voices.map { if (it.description.isBlank()) it.name else "${it.name} (${it.description})" },
-                        onPick = { picked ->
-                            val v = voices.first { picked.startsWith(it.name) }
+                        onPick = { index ->
+                            val v = voices[index]
                             update { it.copy(elevenVoiceId = v.id, elevenVoiceName = v.name) }
                         },
                     )
@@ -311,15 +311,15 @@ private fun KeyField(label: String, saved: String?, onSave: (String?) -> Unit) {
 }
 
 @Composable
-private fun Picker(label: String, current: String, options: List<String>, onPick: (String) -> Unit) {
+private fun Picker(label: String, current: String, options: List<String>, onPick: (index: Int) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) {
             Text("$label: $current", Modifier.weight(1f), maxLines = 1)
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            options.forEach { o ->
-                DropdownMenuItem(text = { Text(o) }, onClick = { onPick(o); open = false })
+            options.forEachIndexed { i, o ->
+                DropdownMenuItem(text = { Text(o) }, onClick = { onPick(i); open = false })
             }
         }
     }

@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.ZonedDateTime
+import kotlin.coroutines.cancellation.CancellationException
 import java.util.Locale
 import java.util.UUID
 
@@ -72,6 +73,9 @@ class Conversation(
     @Volatile private var interrupted = false
     /** The "no voice for this language" notice is shown once per app session. */
     private var voiceNoticeShown = false
+    private var scriptNoticeShown = false
+    /** True while her reply is still arriving (she may already be speaking its first sentences). */
+    @Volatile private var streaming = false
 
     /** The owner typed (or said) [text]. Ignored while she is still thinking. */
     fun send(text: String, spoken: Boolean = false) {
@@ -107,6 +111,16 @@ class Conversation(
     fun interrupt() {
         interrupted = true
         speechOut.stop()
+        // Still writing her reply, but silently: don't look like she's talking.
+        if (streaming && _phase.value == Phase.SPEAKING) _phase.value = Phase.THINKING
+    }
+
+    /** Stop button while she thinks: abandon this reply. What she already wrote is kept. */
+    fun cancelTurn() {
+        _handsFree.value = false
+        speechOut.stop()
+        restart { }
+        _phase.value = Phase.IDLE
     }
 
     fun dismissNotice() {
@@ -127,16 +141,39 @@ class Conversation(
         if (_phase.value == Phase.SPEAKING) speechOut.stop()
         if (_phase.value == Phase.LISTENING) speechIn.cancel()
         job?.cancel()
-        job = scope.launch { block() }
+        // A reply the owner cut short (by sending or talking) is kept, not lost.
+        val partial = _draft.value?.trim()?.takeIf { it.isNotEmpty() }
+        _draft.value = null
+        job = scope.launch {
+            partial?.let { add(ChatMessage(newId(), Role.HER, it, clock())) }
+            block()
+        }
     }
 
-    /** One turn, then (in hands-free mode) keep listening and answering. */
+    /** One turn, then (in hands-free mode) keep listening and answering. Never throws. */
     private suspend fun loop(firstText: String?, spoken: Boolean) {
+        try {
+            runLoop(firstText, spoken)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _draft.value?.trim()?.takeIf { it.isNotEmpty() }?.let { add(ChatMessage(newId(), Role.HER, it, clock())) }
+            _draft.value = null
+            add(ChatMessage(newId(), Role.HER, friendlyText(Failure.OTHER), clock(), isError = true))
+            _handsFree.value = false
+            speechOut.stop()
+            _phase.value = Phase.IDLE
+        }
+    }
+
+    private suspend fun runLoop(firstText: String?, spoken: Boolean) {
         var pending: String? = firstText
+        // Each turn is spoken or typed on its own: a typed message doesn't make later voice turns "texting".
+        var pendingSpoken = spoken || firstText == null
         var silences = 0
         while (true) {
             if (pending != null) {
-                val ok = respond(pending, spoken = spoken || firstText == null)
+                val ok = respond(pending, spoken = pendingSpoken)
                 pending = null
                 if (!ok || !_handsFree.value) break
             }
@@ -145,6 +182,7 @@ class Conversation(
                 is Heard.Text -> {
                     silences = 0
                     pending = heard.text
+                    pendingSpoken = true
                 }
                 Heard.Nothing -> {
                     silences++
@@ -188,7 +226,7 @@ class Conversation(
         }
 
         val splitter = SentenceSplitter()
-        val moodFilter = MoodFilter()
+        var moodFilter = MoodFilter()
         val visible = StringBuilder()
         var failure: Failure? = null
         var spokeAny = false
@@ -196,6 +234,14 @@ class Conversation(
         fun say(sentence: String) {
             val words = SpeechText.speakable(sentence)
             if (!canSpeak || interrupted || words.isEmpty()) return
+            if (!SpeechText.fitsVoice(words, s.voiceLanguage)) {
+                // e.g. Armenian text with an English voice: show it, don't mangle it aloud.
+                if (!scriptNoticeShown) {
+                    scriptNoticeShown = true
+                    _notice.value = "Part of my answer is in a language my voice can't speak, so I only wrote it."
+                }
+                return
+            }
             speechOut.speak(words)
             spokeAny = true
             _phase.value = Phase.SPEAKING
@@ -208,15 +254,26 @@ class Conversation(
             splitter.feed(part).forEach(::say)
         }
 
-        brain.reply(request).collect { event ->
-            when (event) {
-                is BrainEvent.Text -> {
-                    show(moodFilter.feed(event.delta))
-                    moodFilter.mood?.let { _mood.value = it }
+        streaming = true
+        try {
+            brain.reply(request).collect { event ->
+                when (event) {
+                    is BrainEvent.Text -> {
+                        show(moodFilter.feed(event.delta))
+                        moodFilter.mood?.let { _mood.value = it }
+                    }
+                    // After a memory tool call she starts a new round, which may begin with its own mood tag.
+                    BrainEvent.RoundBreak -> {
+                        show(moodFilter.flush())
+                        moodFilter = MoodFilter()
+                        if (visible.isNotBlank() && !visible.last().isWhitespace()) show(" ")
+                    }
+                    is BrainEvent.Failed -> failure = event.reason
+                    is BrainEvent.Remembered, is BrainEvent.Forgot, is BrainEvent.Finished -> Unit
                 }
-                is BrainEvent.Failed -> failure = event.reason
-                is BrainEvent.Remembered, is BrainEvent.Forgot, is BrainEvent.Finished -> Unit
             }
+        } finally {
+            streaming = false
         }
         show(moodFilter.flush())
         splitter.flush()?.let(::say)
@@ -237,7 +294,14 @@ class Conversation(
 
     private suspend fun add(message: ChatMessage) {
         _messages.value = _messages.value + message
-        withContext(io) { chat.append(message) }
+        try {
+            withContext(io) { chat.append(message) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Full or unavailable storage: keep chatting, the message just isn't saved.
+            _notice.value = "I couldn't save our chat to the phone's storage."
+        }
     }
 
     private companion object {

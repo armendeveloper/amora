@@ -1,6 +1,13 @@
 package amora.core.voice
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.concurrent.TimeUnit
+import kotlin.test.assertContains
+import kotlin.test.assertTrue
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -16,7 +23,7 @@ import kotlin.test.assertFailsWith
 class ElevenLabsClientTest {
 
     private val server = MockWebServer().apply { start() }
-    @After fun stop() = server.shutdown()
+    @After fun stop() { runCatching { server.shutdown() } }
 
     private fun client(key: String = "k") = ElevenLabsClient(apiKey = { key }, baseUrl = server.url("/").toString().trimEnd('/'))
 
@@ -67,5 +74,26 @@ class ElevenLabsClientTest {
         assertEquals("hy", elevenLanguageCode("hy-AM"))
         assertEquals("en", elevenLanguageCode("en-US"))
         assertEquals("ru", elevenLanguageCode("RU"))
+    }
+
+    @Test
+    fun cancellingSynthesize_cancelsTheCallPromptly() = runBlocking {
+        server.enqueue(MockResponse().setBody("x").setHeadersDelay(8, TimeUnit.SECONDS))
+        val job = launch(Dispatchers.Default) { runCatching { client().synthesize("hi", "V", "eleven_v4_turbo", "en-US") } }
+        delay(400)
+        val start = System.nanoTime()
+        job.cancelAndJoin()
+        val ms = (System.nanoTime() - start) / 1_000_000
+        assertTrue(ms < 2000, "cancel took $ms ms")
+    }
+
+    @Test
+    fun problemText_explainsCommonFailures() {
+        assertContains(elevenProblemText(401, phoneVoiceCanSpeak = false), "key")
+        assertContains(elevenProblemText(429, phoneVoiceCanSpeak = false), "busy")
+        assertContains(elevenProblemText(402, phoneVoiceCanSpeak = false), "plan")
+        assertContains(elevenProblemText(401, phoneVoiceCanSpeak = false), "text")
+        assertContains(elevenProblemText(500, phoneVoiceCanSpeak = true), "phone's voice")
+        assertContains(elevenProblemText(0, phoneVoiceCanSpeak = false), "reach")
     }
 }

@@ -16,18 +16,34 @@ import amora.core.voice.ElevenLabsClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CoroutineExceptionHandler
+import android.content.pm.ApplicationInfo
+import android.util.Log
 import java.io.File
 
 /** Everything the app needs, created once per process. */
 class AppGraph(app: Application) {
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** An unexpected error in background work is logged, never a crash. */
+    private val safety = CoroutineExceptionHandler { _, e -> Log.e("Amora", "Background error", e) }
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + safety)
 
     val keys = KeyVault(app)
     val settings = SettingsStore(File(app.filesDir, "settings.json"))
     val memories = MemoryStore(File(app.filesDir, "memories.json"))
     private val chat = ChatStore(File(app.filesDir, "chat.jsonl"))
 
-    private val brain = ClaudeBrain(apiKey = { keys.get(ApiKey.ANTHROPIC) }, memories = memories)
+    /**
+     * Debug builds only: a file `debug_base_url` in the app's private storage points Claude
+     * requests at a local test server (used to test the app end-to-end without a real key).
+     */
+    private val debugBaseUrl: String? =
+        if (app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            File(app.filesDir, "debug_base_url").takeIf { it.exists() }?.readText()?.trim()?.ifEmpty { null }
+        } else {
+            null
+        }
+
+    private val brain = ClaudeBrain(apiKey = { keys.get(ApiKey.ANTHROPIC) }, memories = memories, baseUrl = debugBaseUrl)
     val eleven = ElevenLabsClient(apiKey = { keys.get(ApiKey.ELEVENLABS) })
 
     val systemSpeaker = SystemSpeaker(app, settings.settings)

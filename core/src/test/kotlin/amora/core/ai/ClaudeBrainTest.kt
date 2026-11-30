@@ -6,6 +6,11 @@ import amora.core.model.Role
 import amora.core.store.MemoryStore
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -29,7 +34,7 @@ class ClaudeBrainTest {
     private val server = MockWebServer().apply { start() }
     private val memories by lazy { MemoryStore(tmp.root.resolve("m.json")) { 1L } }
 
-    @After fun stop() = server.shutdown()
+    @After fun stop() { runCatching { server.shutdown() } }
 
     private fun brain(key: String = "sk-test") =
         ClaudeBrain(apiKey = { key }, memories = memories, baseUrl = server.url("/").toString(), maxRetries = 0)
@@ -148,5 +153,34 @@ class ClaudeBrainTest {
     fun noKey_failsWithoutRequest() {
         assertEquals(listOf<BrainEvent>(BrainEvent.Failed(Failure.NO_KEY)), run(brain(key = "  ")))
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun roundBreakBetweenTextAndNextToolRound() {
+        server.enqueue(Sse.response(Sse.textThenTool("[mood:loving] A cat named Nuni!", "toolu_9", "save_memory", """{"memory":"Has a cat named Nuni"}""")))
+        server.enqueue(Sse.response(Sse.text("[mood:happy] I love her already.")))
+        val events = run().filter { it is BrainEvent.Text || it is BrainEvent.RoundBreak }
+        assertEquals(
+            listOf(BrainEvent.Text("[mood:loving] A cat named Nuni!"), BrainEvent.RoundBreak, BrainEvent.Text("[mood:happy] I love her already.")),
+            events,
+        )
+    }
+
+    @Test
+    fun noRoundBreakWhenFirstRoundHadNoText() {
+        server.enqueue(Sse.response(Sse.toolUse("toolu_1", "save_memory", """{"memory":"Likes tea"}""")))
+        server.enqueue(Sse.response(Sse.text("Noted.")))
+        assertTrue(run().none { it is BrainEvent.RoundBreak })
+    }
+
+    @Test
+    fun cancelWhileStreamStalls_finishesPromptly() = runBlocking {
+        server.enqueue(Sse.response(Sse.text("Hi ", "love.")).setBodyDelay(8, TimeUnit.SECONDS))
+        val job = launch(Dispatchers.Default) { brain().reply(request()).collect { } }
+        delay(500)
+        val start = System.nanoTime()
+        job.cancelAndJoin()
+        val ms = (System.nanoTime() - start) / 1_000_000
+        assertTrue(ms < 3000, "cancel took $ms ms")
     }
 }

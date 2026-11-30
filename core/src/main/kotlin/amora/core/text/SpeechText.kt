@@ -3,6 +3,9 @@ package amora.core.text
 /** Turns chat text into what should be said out loud: no emojis, markdown, links or *actions*. */
 object SpeechText {
 
+    private val moodTag = Regex("""\[\s*mood\s*:[^\]]*]""", RegexOption.IGNORE_CASE)
+    /** A single *word* between words is emphasis ("I *never* want..."), not a stage direction. */
+    private val emphasis = Regex("""(?<=\p{L}[,]?\s)\*(\p{L}+)\*(?=\s*\p{L})""")
     private val bold = Regex("""\*\*(.+?)\*\*""")
     private val action = Regex("""\*[^*\n]+\*""")
     private val underline = Regex("""__(.+?)__""")
@@ -15,7 +18,9 @@ object SpeechText {
 
     fun speakable(text: String): String {
         var t = text
+        t = moodTag.replace(t, " ")
         t = bold.replace(t, "$1")
+        t = emphasis.replace(t, "$1")
         t = underline.replace(t, "$1")
         t = action.replace(t, " ")
         t = italic.replace(t, "$1")
@@ -26,6 +31,19 @@ object SpeechText {
         t = stripEmoji(t)
         t = spaces.replace(t, " ").trim()
         return spaceBeforePunctuation.replace(t, "$1")
+    }
+
+    /**
+     * False when [text] is in a script the voice for [voiceLanguage] can't read: Armenian letters
+     * need an Armenian voice and Cyrillic needs a Russian one. Latin text is left to any voice.
+     */
+    fun fitsVoice(text: String, voiceLanguage: String): Boolean {
+        val lang = voiceLanguage.substringBefore('-').lowercase()
+        val armenian = text.any { it in 'Ա'..'֏' }
+        val cyrillic = text.any { it in 'Ѐ'..'ӿ' }
+        if (armenian && lang != "hy") return false
+        if (cyrillic && lang != "ru") return false
+        return true
     }
 
     private fun stripEmoji(text: String): String {

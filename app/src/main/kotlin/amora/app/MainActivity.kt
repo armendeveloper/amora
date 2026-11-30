@@ -38,8 +38,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // No background listening: when the app leaves the screen, stop the hands-free loop.
-        val conversation = (application as AmoraApp).graph.conversation
-        conversation.setHandsFree(false)
+        // No background listening or talking once the app leaves the screen (but keep going on rotation).
+        if (!isChangingConfigurations) {
+            val conversation = (application as AmoraApp).graph.conversation
+            conversation.setHandsFree(false)
+            conversation.interrupt()
+        }
     }
 }

@@ -42,6 +42,9 @@ object Sse {
     fun toolUse(id: String, name: String, inputJson: String): String =
         start() + thinking(0) + toolBlock(1, id, name, inputJson) + end("tool_use")
 
+    fun textThenTool(text: String, id: String, name: String, inputJson: String): String =
+        start() + thinking(0) + textBlock(1, listOf(text)) + toolBlock(2, id, name, inputJson) + end("tool_use")
+
     fun refusal(): String =
         start() + end("refusal", """{"type":"refusal","category":null,"explanation":"Declined"}""")
 

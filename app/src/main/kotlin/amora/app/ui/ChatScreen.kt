@@ -97,6 +97,7 @@ fun ChatScreen(graph: AppGraph, onOpenSettings: () -> Unit) {
     val phase by conversation.phase.collectAsState()
     val handsFree by conversation.handsFree.collectAsState()
     val notice by conversation.notice.collectAsState()
+    val voiceProblem by graph.elevenSpeaker.problem.collectAsState()
     val mood by conversation.mood.collectAsState()
     val heard by conversation.heardPartial.collectAsState()
     val level by conversation.voiceLevel.collectAsState()
@@ -171,6 +172,9 @@ fun ChatScreen(graph: AppGraph, onOpenSettings: () -> Unit) {
             AnimatedVisibility(notice != null) {
                 NoticeCard(notice.orEmpty(), onOpenSettings, onDismiss = conversation::dismissNotice)
             }
+            AnimatedVisibility(voiceProblem != null) {
+                NoticeCard(voiceProblem.orEmpty(), onOpenSettings, onDismiss = graph.elevenSpeaker::dismissProblem)
+            }
 
             LazyColumn(
                 state = listState,
@@ -209,6 +213,7 @@ fun ChatScreen(graph: AppGraph, onOpenSettings: () -> Unit) {
                 onHandsFree = { on -> if (on) withMic { conversation.setHandsFree(true) } else conversation.setHandsFree(false) },
                 onVoiceReplies = { on -> graph.settings.update { it.copy(voiceReplies = on) }; if (!on) conversation.interrupt() },
                 onStop = conversation::interrupt,
+                onCancel = conversation::cancelTurn,
             )
         }
     }
@@ -332,6 +337,7 @@ private fun InputBar(
     onHandsFree: (Boolean) -> Unit,
     onVoiceReplies: (Boolean) -> Unit,
     onStop: () -> Unit,
+    onCancel: () -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     val canSend = text.isNotBlank() && phase != Phase.THINKING
@@ -374,6 +380,9 @@ private fun InputBar(
         )
         Spacer(Modifier.size(6.dp))
         when {
+            phase == Phase.THINKING -> FilledIconButton(onClick = onCancel, modifier = Modifier.size(52.dp)) {
+                Icon(Icons.Rounded.Stop, contentDescription = "Stop her reply")
+            }
             text.isNotBlank() -> FilledIconButton(onClick = { send() }, enabled = canSend, modifier = Modifier.size(52.dp)) {
                 Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send")
             }

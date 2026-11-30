@@ -8,6 +8,7 @@ import amora.core.store.MemoryStore
 import com.anthropic.client.AnthropicClient
 import com.anthropic.client.okhttp.AnthropicOkHttpClient
 import com.anthropic.core.JsonValue
+import com.anthropic.core.Timeout
 import com.anthropic.core.jsonMapper
 import com.anthropic.errors.AnthropicIoException
 import com.anthropic.errors.AnthropicServiceException
@@ -26,6 +27,9 @@ import com.anthropic.models.messages.Tool
 import com.anthropic.models.messages.ToolResultBlockParam
 import com.anthropic.models.messages.ToolUseBlock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -51,8 +55,13 @@ class ClaudeBrain(
     private val baseUrl: String? = null,
     private val model: String = "claude-opus-5-5",
     private val maxToolRounds: Int = 4,
-    private val maxRetries: Int = 2,
-    private val timeout: Duration = Duration.ofSeconds(120),
+    private val maxRetries: Int = 1,
+    private val timeout: Timeout = Timeout.builder()
+        .connect(Duration.ofSeconds(10))
+        .read(Duration.ofSeconds(45))
+        .write(Duration.ofSeconds(30))
+        .request(Duration.ofMinutes(10))
+        .build(),
 ) : CompanionBrain {
 
     @Volatile private var cached: Pair<String, AnthropicClient>? = null
@@ -78,17 +87,32 @@ class ClaudeBrain(
         val base = baseParams(request)
         val messages = request.history.map(::toParam).toMutableList()
         val full = StringBuilder()
-        repeat(maxToolRounds + 1) {
+        var textThisRound = false
+        repeat(maxToolRounds + 1) { round ->
+            if (round > 0 && textThisRound) {
+                full.append(' ')
+                emit(BrainEvent.RoundBreak)
+            }
+            textThisRound = false
             val accumulator = MessageAccumulator.create()
-            client.messages().createStreaming(base.toBuilder().messages(messages).build()).use { stream ->
-                for (event in stream.stream().iterator()) {
-                    currentCoroutineContext().ensureActive()
-                    accumulator.accumulate(event)
-                    val text = event.contentBlockDelta().flatMap { it.delta().text() }.orElse(null)?.text()
-                    if (!text.isNullOrEmpty()) {
-                        full.append(text)
-                        emit(BrainEvent.Text(text))
+            coroutineScope {
+                val stream = client.messages().createStreaming(base.toBuilder().messages(messages).build())
+                // A blocking read can't see cancellation; closing the stream unblocks it at once.
+                val closer = launch { try { awaitCancellation() } finally { stream.close() } }
+                try {
+                    for (event in stream.stream().iterator()) {
+                        currentCoroutineContext().ensureActive()
+                        accumulator.accumulate(event)
+                        val text = event.contentBlockDelta().flatMap { it.delta().text() }.orElse(null)?.text()
+                        if (!text.isNullOrEmpty()) {
+                            full.append(text)
+                            textThisRound = true
+                            emit(BrainEvent.Text(text))
+                        }
                     }
+                } finally {
+                    closer.cancel()
+                    stream.close()
                 }
             }
             val message = accumulator.message()

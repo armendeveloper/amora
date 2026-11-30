@@ -17,8 +17,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import amora.core.voice.ElevenLabsException
+import amora.core.voice.elevenProblemText
 import java.io.File
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.resume
 
 /**
@@ -43,6 +48,7 @@ class ElevenLabsSpeaker(
     private var pending = 0
     private var idle = CompletableDeferred(Unit)
     private var fileIndex = 0
+    private val limiter = Semaphore(2)
 
     private val _problem = MutableStateFlow<String?>(null)
     /** The last ElevenLabs error, for Settings / the chat notice. */
@@ -52,9 +58,18 @@ class ElevenLabsSpeaker(
     fun speak(text: String) {
         val s = settings.value
         val audio = scope.async(Dispatchers.IO) {
-            runCatching { client.synthesize(text, s.elevenVoiceId, s.elevenModel, s.voiceLanguage) }
-                .onFailure { _problem.value = "ElevenLabs: ${it.message}" }
-                .getOrNull()
+            try {
+                // At most 2 requests at once: ElevenLabs plans limit concurrent requests.
+                limiter.withPermit { client.synthesize(text, s.elevenVoiceId, s.elevenModel, s.voiceLanguage) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ElevenLabsException) {
+                report(e.code)
+                null
+            } catch (e: Exception) {
+                report(0)
+                null
+            }
         }
         if (pending == 0) idle = CompletableDeferred()
         pending++
@@ -83,12 +98,19 @@ class ElevenLabsSpeaker(
         fallback.stop()
     }
 
+    fun dismissProblem() {
+        _problem.value = null
+    }
+
+    private fun report(code: Int) {
+        _problem.value = elevenProblemText(code, phoneVoiceCanSpeak = fallback.supports(settings.value.voiceLanguage))
+    }
+
     private suspend fun playLoop(channel: Channel<Item>) {
         for (item in channel) {
             val bytes = item.audio.await()
-            if (bytes != null && bytes.isNotEmpty()) {
+            if (bytes != null && bytes.isNotEmpty() && play(bytes)) {
                 _problem.value = null
-                play(bytes)
             } else if (fallback.supports(settings.value.voiceLanguage)) {
                 fallback.speak(item.text)
                 fallback.awaitIdle()
@@ -100,10 +122,13 @@ class ElevenLabsSpeaker(
         }
     }
 
-    private suspend fun play(bytes: ByteArray) {
+    /** Plays one MP3 clip. Returns false when it couldn't be written or played. */
+    private suspend fun play(bytes: ByteArray): Boolean {
         val file = withContext(Dispatchers.IO) {
-            File(cacheDir, "s${fileIndex++ % 8}.mp3").apply { writeBytes(bytes) }
-        }
+            // The cache folder can be cleared by Android at any time.
+            runCatching { File(cacheDir.apply { mkdirs() }, "s${fileIndex++ % 8}.mp3").apply { writeBytes(bytes) } }.getOrNull()
+        } ?: return false
+        var ok = true
         withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { cont ->
                 val mp = MediaPlayer()
@@ -122,10 +147,11 @@ class ElevenLabsSpeaker(
                     )
                     mp.setDataSource(file.absolutePath)
                     mp.setOnCompletionListener { done() }
-                    mp.setOnErrorListener { _, _, _ -> done(); true }
+                    mp.setOnErrorListener { _, _, _ -> ok = false; done(); true }
                     mp.prepare()
                     mp.start()
                 } catch (e: Exception) {
+                    ok = false
                     done()
                 }
                 cont.invokeOnCancellation {
@@ -134,5 +160,6 @@ class ElevenLabsSpeaker(
                 }
             }
         }
+        return ok
     }
 }
