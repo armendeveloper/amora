@@ -74,9 +74,27 @@ class ClaudeBrainTest {
         assertEquals(true, b["stream"]!!.jsonPrimitive.boolean)
         assertEquals("default", b["fallbacks"]!!.jsonPrimitive.content)
         assertEquals("low", b["output_config"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
-        val system = b["system"]!!.jsonArray
-        assertEquals(listOf("You are Ani.", "It is evening."), system.map { it.jsonObject["text"]!!.jsonPrimitive.content })
         assertEquals(listOf("save_memory", "forget_memory"), b["tools"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content })
+    }
+
+    @Test
+    fun cacheFriendlyLayout() {
+        server.enqueue(Sse.response(Sse.text("ok")))
+        run()
+        val b = body()
+        // The top-level system prompt holds only the stable persona, cached.
+        val system = b["system"]!!.jsonArray.single().jsonObject
+        assertEquals("You are Ani.", system["text"]!!.jsonPrimitive.content)
+        assertEquals("ephemeral", system["cache_control"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        // No automatic breakpoint: it would land on the per-turn context and never be read back.
+        assertEquals(null, b["cache_control"])
+        // The owner's newest message carries the breakpoint; the per-turn context follows it.
+        val messages = b["messages"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(listOf("user", "system"), messages.map { it["role"]!!.jsonPrimitive.content })
+        val newest = (messages[0]["content"] as JsonArray).single().jsonObject
+        assertEquals("Բարև", newest["text"]!!.jsonPrimitive.content)
+        assertEquals("ephemeral", newest["cache_control"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("It is evening.", messages[1]["content"]!!.jsonPrimitive.content)
     }
 
     @Test
@@ -101,6 +119,11 @@ class ClaudeBrainTest {
         val result = (last["content"] as JsonArray).single().jsonObject
         assertEquals("tool_result", result["type"]!!.jsonPrimitive.content)
         assertEquals("toolu_1", result["tool_use_id"]!!.jsonPrimitive.content)
+        // The context system message stays where it was; the tool round is appended after it.
+        assertEquals(
+            listOf("user", "system", "assistant", "user"),
+            second["messages"]!!.jsonArray.map { it.jsonObject["role"]!!.jsonPrimitive.content },
+        )
     }
 
     @Test

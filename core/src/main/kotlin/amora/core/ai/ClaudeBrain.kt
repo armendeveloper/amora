@@ -85,7 +85,7 @@ class ClaudeBrain(
     /** Runs the streamed conversation, including tool rounds. Returns a failure, or null when finished. */
     private suspend fun FlowCollector<BrainEvent>.converse(client: AnthropicClient, request: BrainRequest): Failure? {
         val base = baseParams(request)
-        val messages = request.history.map(::toParam).toMutableList()
+        val messages = requestMessages(request).toMutableList()
         val full = StringBuilder()
         var textThisRound = false
         repeat(maxToolRounds + 1) { round ->
@@ -162,18 +162,28 @@ class ClaudeBrain(
         }
     }
 
+    /**
+     * Cache-friendly layout: the history (with a cache breakpoint on the owner's newest message)
+     * is byte-identical from turn to turn, so each request reads the previous turns from cache.
+     * The per-turn context (time, memories, spoken or texted) goes last, as a system message.
+     */
+    private fun requestMessages(request: BrainRequest): List<MessageParam> {
+        val cache = CacheControlEphemeral.builder().build()
+        val newest = request.history.last()
+        return request.history.dropLast(1).map(::toParam) +
+            MessageParam.ofUserOfContentBlockParams(
+                listOf(ContentBlockParam.ofText(TextBlockParam.builder().text(newest.text).cacheControl(cache).build())),
+            ) +
+            MessageParam.ofSystem(request.context)
+    }
+
     private fun baseParams(request: BrainRequest): MessageCreateParams {
         val cache = CacheControlEphemeral.builder().build()
         return MessageCreateParams.builder()
             .model(model)
             .maxTokens(16000L)
-            .systemOfTextBlockParams(
-                listOf(
-                    // Persona only changes with Settings: cache everything up to here.
-                    TextBlockParam.builder().text(request.persona).cacheControl(cache).build(),
-                    TextBlockParam.builder().text(request.context).build(),
-                ),
-            )
+            // Persona only changes with Settings: tools + persona are cached as one stable prefix.
+            .systemOfTextBlockParams(listOf(TextBlockParam.builder().text(request.persona).cacheControl(cache).build()))
             .outputConfig(
                 OutputConfig.builder()
                     .effort(if (request.depth == Depth.DEEP) OutputConfig.Effort.HIGH else OutputConfig.Effort.LOW)
@@ -181,7 +191,6 @@ class ClaudeBrain(
             )
             .addTool(tool(SAVE, "Save one short, durable fact about the person (their life, people, plans, likes, important dates). Not for small talk.", "memory", "The fact, written as a short sentence."))
             .addTool(tool(FORGET, "Forget a saved memory that turned out wrong or outdated.", "memory_id", "The id shown in brackets, e.g. m3."))
-            .cacheControl(cache)
             .putAdditionalHeader("anthropic-beta", FALLBACK_BETA)
             .putAdditionalBodyProperty("fallbacks", JsonValue.from("default"))
             .messages(listOf(toParam(request.history.last())))

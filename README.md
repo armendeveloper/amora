@@ -50,6 +50,15 @@ and is drawn as an animated woman whose face follows her mood.
 - **🔊** turns spoken replies on or off.
 - **Settings → Memories** shows what she remembers; you can delete any of it.
 
+## Cost
+
+Her brain is billed by Anthropic per token. Requests are laid out for prompt caching: her
+personality and the recent chat are reused from cache (at 5% of the normal price) and only the
+newest message and her reply are billed in full. Expect roughly **$0.01–0.02 per message** in a
+long Armenian chat (more if a chat pauses for over 5 minutes, when the cache expires). Set a
+monthly spending limit in the Anthropic Console to stay in budget. ElevenLabs is billed separately
+by characters; the phone's own speech recognition and voice are free.
+
 ## For developers
 
 - `core/` — plain Kotlin, all logic and tests: `.\gradlew.bat :core:test`

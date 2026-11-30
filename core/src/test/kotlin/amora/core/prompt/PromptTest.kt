@@ -98,4 +98,18 @@ class PromptTest {
         assertEquals("last", out.last().text)
         assertEquals(Role.USER, out.first().role)
     }
+
+    /** A conversation of [turns] full turns plus the owner's new message. */
+    private fun chatOf(turns: Int) =
+        (1..turns).flatMap { listOf(m("u$it", Role.USER), m("h$it", Role.HER)) } + m("new", Role.USER)
+
+    @Test
+    fun history_windowStartStaysPutForSeveralTurns() {
+        // Each turn adds 2 messages. The window's first message (the start of the cached
+        // prefix) must not move on every turn, only every few turns.
+        val starts = (20..40).map { HistoryWindow.select(chatOf(it)).first().text }
+        val moves = starts.zipWithNext().count { (a, b) -> a != b }
+        assertTrue(moves <= 3, "window start moved $moves times in 20 turns: $starts")
+        (20..40).forEach { assertTrue(HistoryWindow.select(chatOf(it)).size <= 40) }
+    }
 }
